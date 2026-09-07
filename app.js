@@ -68,6 +68,44 @@ function el(tag, cls, attrs={}) {
   Object.entries(attrs).forEach(([k,v]) => { if(k==="text") e.textContent=v; else if(k==="html") e.innerHTML=v; else e.setAttribute(k,v); });
   return e;
 }
+
+function setFittedTermText(element, text) {
+  element.textContent = "";
+  const textWrap=el("span","term-text");
+  String(text).split(/(\s+)/).filter(Boolean).forEach(part => {
+    if (/^\s+$/.test(part)) {
+      textWrap.appendChild(document.createTextNode(" "));
+      return;
+    }
+    textWrap.appendChild(el("span","term-word",{text:part}));
+  });
+  element.appendChild(textWrap);
+}
+
+function fitTermText(element) {
+  const words=[...element.querySelectorAll(".term-word")];
+  if(!words.length) return;
+  element.style.fontSize="";
+  const style=getComputedStyle(element);
+  const available=element.clientWidth-parseFloat(style.paddingLeft)-parseFloat(style.paddingRight);
+  const longest=Math.max(...words.map(word=>word.scrollWidth));
+  if(available>0&&longest>available) {
+    const baseSize=parseFloat(style.fontSize);
+    element.style.fontSize=`${Math.max(1,baseSize*(available/longest)*.96)}px`;
+  }
+}
+
+let _termFitFrame=null;
+function scheduleTermTextFit() {
+  if(_termFitFrame) cancelAnimationFrame(_termFitFrame);
+  _termFitFrame=requestAnimationFrame(()=>{
+    document.querySelectorAll(".term-prompt-tile, .term-tile").forEach(fitTermText);
+    _termFitFrame=null;
+  });
+}
+window.addEventListener("resize",scheduleTermTextFit);
+document.fonts?.ready.then(scheduleTermTextFit);
+
 function readImageFile(file, cb) {
   const r = new FileReader();
   r.onload = e => cb(e.target.result);
@@ -263,11 +301,20 @@ const state = {
   termSetup: { template:null, selectedIds:new Set(), mode:"round", gridCols:2, gridRows:3, direction:"termToDefinition", showSelection:false },
   quiz: { template:null, settings:{order:"sequential",mode:"freetext"}, queue:[], current:0, results:{}, answered:new Set(), mcOptions:[], mcAnswered:null, feedback:null, hoveredPinId:null },
   matchQuiz: { template:null, colOrders:[], selected:null, dragging:null, checkResult:null, showWrong:false },
-  termQuiz: { template:null, scopeTerms:[], queue:[], mode:"round", gridCols:2, gridRows:3, direction:"termToDefinition", currentTerm:null, definitionOptions:[], feedback:null, results:{}, practice:false, completed:false },
+  termQuiz: { template:null, scopeTerms:[], quizTerms:[], remainingTerms:[], roundTerms:[], queue:[], mode:"round", gridCols:2, gridRows:3, direction:"termToDefinition", currentTerm:null, definitionOptions:[], feedback:null, results:{}, completedIds:new Set(), wrongSelections:new Set(), advancePending:false, roundNumber:0, practice:false, completed:false },
   resultsData: null,
 };
 
-function navigate(screen) { state.screen = screen; render(); }
+let _termAdvanceTimer=null;
+function clearTermAdvanceTimer() {
+  if(_termAdvanceTimer) clearTimeout(_termAdvanceTimer);
+  _termAdvanceTimer=null;
+}
+function navigate(screen) {
+  if(state.screen==="termQuiz"&&screen!=="termQuiz") clearTermAdvanceTimer();
+  state.screen = screen;
+  render();
+}
 
 // ─── Render dispatcher ────────────────────────────────────────────────────────
 
@@ -1396,9 +1443,9 @@ function renderTermSetup() {
 
   const modeCard=el("div","card"); modeCard.appendChild(el("div","section-label",{text:"Practice Mode"}));
   const modes=[
-    ["round","One Round","Practice the selected terms once, without repopulating."],
-    ["complete","Practice All","Practice every selected term once, with a fresh definition grid for each term."],
-    ["indefinite","Indefinite","Keep receiving a fresh shuffled pass through the selected terms until you stop."]
+    ["round","One Round","Keep one grid in place until every tile has been answered."],
+    ["complete","Practice All","Work through every selected term in fixed, grid-sized rounds."],
+    ["indefinite","Indefinite","Repeat fixed, grid-sized rounds until you stop."]
   ];
   const options=el("div","term-mode-options mt16");
   modes.forEach(([value,label,description])=>{
@@ -1452,69 +1499,102 @@ function renderTermSetup() {
 }
 
 function startTermQuiz(template, {scopeTerms=template.terms, mode="round", practice=false, gridCols=template.gridCols||2, gridRows=template.gridRows||3, direction="termToDefinition"}={}) {
-  state.termQuiz={template,scopeTerms:[...scopeTerms],queue:shuffle([...scopeTerms]),mode,gridCols,gridRows,direction,currentTerm:null,definitionOptions:[],feedback:null,results:{},practice,completed:false};
+  clearTermAdvanceTimer();
+  const capacity=Math.max(1,gridCols*gridRows);
+  const sourceTerms=[...scopeTerms];
+  const quizTerms=mode==="round"?shuffle(sourceTerms).slice(0,capacity):sourceTerms;
+  state.termQuiz={template,scopeTerms:sourceTerms,quizTerms,remainingTerms:shuffle(quizTerms),roundTerms:[],queue:[],mode,gridCols,gridRows,direction,currentTerm:null,definitionOptions:[],feedback:null,results:{},completedIds:new Set(),wrongSelections:new Set(),advancePending:false,roundNumber:0,practice,completed:false};
   state.screen="termQuiz";
   nextTermQuestion();
 }
 
 function nextTermQuestion() {
   const tq=state.termQuiz;
+  clearTermAdvanceTimer();
   if(!tq.queue.length) {
-    if(tq.mode==="indefinite") { tq.queue=shuffle([...tq.scopeTerms]); tq.results={}; }
-    else { finishTermQuiz(); return; }
+    if(!tq.remainingTerms.length&&tq.mode==="indefinite") {
+      tq.remainingTerms=shuffle([...tq.quizTerms]);
+      tq.results={};
+      tq.completedIds.clear();
+      tq.roundNumber=0;
+    }
+    if(!tq.remainingTerms.length) { finishTermQuiz(); return; }
+    const capacity=Math.max(1,tq.gridCols*tq.gridRows);
+    tq.roundTerms=tq.remainingTerms.splice(0,capacity);
+    tq.queue=shuffle([...tq.roundTerms]);
+    tq.definitionOptions=shuffle([...tq.roundTerms]);
+    tq.roundNumber+=1;
   }
   tq.currentTerm=tq.queue.shift();
-  const capacity=tq.gridCols*tq.gridRows;
-  const decoys=shuffle(tq.scopeTerms.filter(pair=>pair.id!==tq.currentTerm.id)).slice(0,Math.max(0,capacity-1));
-  tq.definitionOptions=shuffle([tq.currentTerm,...decoys]);
   tq.feedback=null;
+  tq.wrongSelections.clear();
+  tq.advancePending=false;
   render();
 }
 
 function answerTermDefinition(definitionId) {
   const tq=state.termQuiz;
-  if(tq.feedback||!tq.currentTerm) return;
+  if(tq.advancePending||!tq.currentTerm||tq.completedIds.has(definitionId)||tq.wrongSelections.has(definitionId)) return;
   const correct=definitionId===tq.currentTerm.id;
-  tq.results[tq.currentTerm.id]=correct;
-  tq.feedback={correct,selectedId:definitionId};
+  if(!Object.prototype.hasOwnProperty.call(tq.results,tq.currentTerm.id)) tq.results[tq.currentTerm.id]=correct;
+  if(!correct) {
+    tq.wrongSelections.add(definitionId);
+    tq.feedback={correct:false,selectedId:definitionId};
+    render();
+    return;
+  }
+  tq.completedIds.add(tq.currentTerm.id);
+  tq.feedback={correct:true,selectedId:definitionId};
+  tq.advancePending=true;
   render();
+  _termAdvanceTimer=setTimeout(nextTermQuestion,2000);
 }
 
 function finishTermQuiz() {
   const tq=state.termQuiz;
+  clearTermAdvanceTimer();
   tq.completed=true; tq.currentTerm=null; tq.definitionOptions=[];
   const correct=Object.values(tq.results).filter(Boolean).length;
-  saveTermMatchScore(tq.template.id,{correct,total:tq.scopeTerms.length,percent:Math.round(correct/tq.scopeTerms.length*100),date:new Date().toISOString()});
+  saveTermMatchScore(tq.template.id,{correct,total:tq.quizTerms.length,percent:Math.round(correct/tq.quizTerms.length*100),date:new Date().toISOString()});
   render();
 }
 
 function renderTermQuiz() {
   const tq=state.termQuiz, {template,currentTerm,definitionOptions,feedback,completed}=tq;
   const scoreHistory=loadTermMatchScores()[template.id]||[];
-  const answered=Object.keys(tq.results).length;
+  const answered=tq.completedIds.size;
   const wrap=el("div");
   const topbar=el("div","topbar");
   const back=el("button","btn btn-ghost btn-sm",{text:"← Home"}); back.onclick=()=>navigate("home");
   topbar.append(back,el("h2",null,{text:template.name})); wrap.appendChild(topbar);
   const instruction=el("div","quiz-description-card");
   const promptIsTerm=tq.direction==="termToDefinition";
-  instruction.textContent=tq.practice?"Practice Incorrect: answer each missed term once.":tq.mode==="indefinite"?"Indefinite practice: the selected terms reshuffle after each completed pass.":`Match the ${promptIsTerm?"name":"definition"} on the left to the ${promptIsTerm?"definition":"name"} tiles. Feedback appears immediately.`;
+  instruction.textContent=tq.practice?"Practice the terms missed on the first try.":tq.mode==="indefinite"?"Keep matching through repeating rounds.":`Match each ${promptIsTerm?"name":"definition"} to its ${promptIsTerm?"definition":"name"}.`;
   wrap.appendChild(instruction);
 
   if(!completed) {
-    wrap.appendChild(el("div","text-muted mt16",{text:`Term ${answered+1} of ${tq.scopeTerms.length} · ${tq.gridCols} × ${tq.gridRows} definition grid`}));
+    const questionNumber=Math.min(tq.quizTerms.length,answered+(tq.advancePending?0:1));
+    const totalRounds=Math.ceil(tq.quizTerms.length/Math.max(1,tq.gridCols*tq.gridRows));
+    const roundStatus=tq.mode==="round"?"":` · Round ${tq.roundNumber}${tq.mode==="complete"?` of ${totalRounds}`:""}`;
+    wrap.appendChild(el("div","text-muted mt16",{text:`Term ${questionNumber} of ${tq.quizTerms.length}${roundStatus}`}));
     const board=el("div","term-match-board mt8");
     const termList=el("section","term-tile-list"); termList.appendChild(el("h3","term-list-heading",{text:promptIsTerm?"Name":"Definition"}));
-    termList.appendChild(el("div","term-prompt-tile",{text:promptIsTerm?currentTerm.term:currentTerm.definition}));
+    const prompt=el("div","term-prompt-tile");
+    setFittedTermText(prompt,promptIsTerm?currentTerm.term:currentTerm.definition);
+    termList.appendChild(prompt);
 
     const definitionList=el("section","term-tile-list"); definitionList.appendChild(el("h3","term-list-heading",{text:promptIsTerm?"Definitions":"Names"}));
     const defs=el("div","term-tile-grid"); defs.style.cssText=`--term-columns:${tq.gridCols}; --term-rows:${tq.gridRows}`;
     definitionOptions.forEach(pair=>{
       const selected=feedback?.selectedId===pair.id;
-      const isCorrect=feedback&&pair.id===currentTerm.id;
-      const isWrong=selected&&!feedback.correct;
-      const tile=el("button",`term-tile term-tile-definition${selected?" selected":""}${isCorrect?" result-correct":""}${isWrong?" result-wrong":""}`,{text:promptIsTerm?pair.definition:pair.term});
-      tile.disabled=Boolean(feedback);
+      const isCorrect=feedback?.correct&&pair.id===currentTerm.id;
+      const wasCorrect=tq.completedIds.has(pair.id)&&!isCorrect;
+      const isWrong=tq.wrongSelections.has(pair.id);
+      const tile=el("button",`term-tile term-tile-definition${selected?" selected":""}${isCorrect?" result-correct":""}${wasCorrect?" previously-correct":""}${isWrong?" result-wrong":""}`);
+      const tileText=promptIsTerm?pair.definition:pair.term;
+      setFittedTermText(tile,tileText);
+      tile.setAttribute("aria-label",`${tileText}${isCorrect?", correct":wasCorrect?", completed":isWrong?", incorrect":""}`);
+      tile.disabled=tq.advancePending||wasCorrect||isWrong;
       tile.onclick=()=>answerTermDefinition(pair.id);
       defs.appendChild(tile);
     });
@@ -1522,23 +1602,23 @@ function renderTermQuiz() {
 
     const actions=el("div","match-action-bar");
     if(feedback) {
-      actions.append(el("div",`feedback ${feedback.correct?"correct":"wrong"}`,{text:feedback.correct?"✓ Correct":"✕ Incorrect"}));
-      const next=el("button","btn btn-primary",{text:"Next Term →"}); next.onclick=nextTermQuestion; actions.appendChild(next);
+      actions.append(el("div",`feedback ${feedback.correct?"correct":"wrong"}`,{text:feedback.correct?"✓ Correct":"Try again",role:"status","aria-live":"polite"}));
     }
-    const reset=el("button","btn btn-ghost",{text:"↺ Restart"}); reset.onclick=()=>startTermQuiz(template,{scopeTerms:tq.scopeTerms,mode:tq.mode,practice:tq.practice,gridCols:tq.gridCols,gridRows:tq.gridRows,direction:tq.direction}); actions.appendChild(reset);
+    const reset=el("button","btn btn-ghost",{text:"↺ Restart"}); reset.onclick=()=>startTermQuiz(template,{scopeTerms:tq.quizTerms,mode:tq.mode,practice:tq.practice,gridCols:tq.gridCols,gridRows:tq.gridRows,direction:tq.direction}); actions.appendChild(reset);
     wrap.appendChild(actions);
   } else {
     const correct=Object.values(tq.results).filter(Boolean).length;
-    const wrongTerms=tq.scopeTerms.filter(pair=>tq.results[pair.id]===false);
+    const wrongTerms=tq.quizTerms.filter(pair=>tq.results[pair.id]===false);
     const banner=el("div",`match-result-banner ${wrongTerms.length?"has-wrong":"all-correct"} mt16`);
-    const message=wrongTerms.length?"<div style=\"font-weight:800;font-size:1.1rem\">Pass complete</div><div style=\"color:var(--text-muted);font-size:.9rem;margin-top:4px\">Your result has been saved on this device.</div>":"<div style=\"font-weight:800;font-size:1.1rem\">🎉 Perfect pass!</div><div style=\"color:var(--text-muted);font-size:.9rem;margin-top:4px\">Your result has been saved on this device.</div>";
-    banner.append(el("div","banner-score",{text:`${correct}/${tq.scopeTerms.length}`}),el("div",null,{html:message})); wrap.appendChild(banner);
+    const message=wrongTerms.length?"<div style=\"font-weight:800;font-size:1.1rem\">Pass complete</div><div style=\"color:var(--text-muted);font-size:.9rem;margin-top:4px\">First-try result saved on this device.</div>":"<div style=\"font-weight:800;font-size:1.1rem\">🎉 Perfect pass!</div><div style=\"color:var(--text-muted);font-size:.9rem;margin-top:4px\">First-try result saved on this device.</div>";
+    banner.append(el("div","banner-score",{text:`${correct}/${tq.quizTerms.length}`}),el("div",null,{html:message})); wrap.appendChild(banner);
     const actions=el("div","match-action-bar");
-    if(wrongTerms.length) { const practice=el("button","btn btn-primary",{text:"🔁 Practice Incorrect"}); practice.onclick=()=>startTermQuiz(template,{scopeTerms:wrongTerms,practice:true,gridCols:tq.gridCols,gridRows:tq.gridRows,direction:tq.direction}); actions.appendChild(practice); }
-    const again=el("button","btn btn-sage",{text:"↺ Try Again"}); again.onclick=()=>startTermQuiz(template,{scopeTerms:tq.scopeTerms,mode:tq.mode,gridCols:tq.gridCols,gridRows:tq.gridRows,direction:tq.direction});
+    if(wrongTerms.length) { const practice=el("button","btn btn-primary",{text:"🔁 Practice Incorrect"}); practice.onclick=()=>startTermQuiz(template,{scopeTerms:wrongTerms,mode:"complete",practice:true,gridCols:tq.gridCols,gridRows:tq.gridRows,direction:tq.direction}); actions.appendChild(practice); }
+    const again=el("button","btn btn-sage",{text:"↺ Try Again"}); again.onclick=()=>startTermQuiz(template,{scopeTerms:tq.quizTerms,mode:tq.mode,gridCols:tq.gridCols,gridRows:tq.gridRows,direction:tq.direction});
     const home=el("button","btn btn-ghost",{text:"🏠 Home"}); home.onclick=()=>navigate("home"); actions.append(again,home); wrap.appendChild(actions);
   }
   if(scoreHistory.length) wrap.appendChild(el("div","term-score-history mt16",{text:`Previous scores: ${scoreHistory.slice(-5).map(score=>`${score.correct}/${score.total}`).join(" · ")}`}));
+  scheduleTermTextFit();
   return wrap;
 }
 
